@@ -1,62 +1,67 @@
 # `scrapingd` — Daemon POSIX de Monitorización de Precios con Notificaciones D-Bus
 
-Servicio en segundo plano (*daemon*) desarrollado íntegramente con la biblioteca estándar de Python para sistemas Linux. Monitoriza de forma periódica el precio de un producto servido por un servidor HTTP local reproducible, detecta variaciones respecto al último valor registrado y envía notificaciones gráficas de escritorio a través del bus de sesión **D-Bus**, integrándose con **`systemd --user`** para la gestión de su ciclo de vida y autorrecuperación.
+> **Proyecto Universitario — Programación de Sistemas y Sistemas Operativos**  
+> Implementación desde cero de un demonio (*daemon*) en Linux utilizando exclusivamente la biblioteca estándar de Python. Vigila de forma periódica el precio de un producto servido por un servidor HTTP local reproducible, detecta cambios respecto al último valor registrado y envía notificaciones gráficas de escritorio a través de **D-Bus**, integrándose con **`systemd --user`** para su gestión y autorrecuperación.
 
 ---
 
-## 1. Arquitectura y Estructura de Directorios
+## Descripción y Objetivos Técnicos
 
-El repositorio de trabajo (`daemon/`) desacopla el entorno web de pruebas (`dummy_web/`) del código del servicio y su automatización de despliegue (`scrapingd/`):
+El objetivo de esta práctica es diseñar y desplegar un servicio en segundo plano real en Linux aplicando los mecanismos fundamentales de programación de sistemas POSIX:
+
+* **Demonización POSIX completa:** Secuencia de doble `fork()`, creación de una nueva sesión mediante `setsid()` para desvincular la terminal controladora (`TTY = ?`), aislamiento del directorio de trabajo (`chdir("/")`) y máscara (`umask(0)`), y redirección de `stdin`, `stdout` y `stderr` hacia `/dev/null` mediante `dup2()`.
+* **Exclusión mutua atómica en el kernel (`fcntl.flock`):** Protección del archivo `.pid` mediante un bloqueo exclusivo no bloqueante (`LOCK_EX | LOCK_NB`) sobre el descriptor abierto. Evita condiciones de carrera (*TOCTOU*) al arrancar y bloqueos huérfanos si el proceso recibe un `SIGKILL`.
+* **Manejo de señales y espera interrumpible:** Captura de `SIGTERM` (apagado controlado) y `SIGHUP` (recarga de configuración en caliente) combinada con `threading.Event`. Esto permite despertar al daemon en microsegundos ante una señal sin sufrir el reinicio de `clock_nanosleep` propio de `time.sleep()` (PEP 475).
+* **Notificaciones de escritorio vía D-Bus y `systemd --user`:** Despliegue sin privilegios de `root` en `~/.config/systemd/user/` para compartir el UID de la sesión gráfica y autenticarse ante el bus de sesión (`/run/user/<UID>/bus`) al invocar `notify-send`.
+* **Web scraping ligero orientado a eventos:** Extracción en flujo del nodo `<span id="precio">` mediante `html.parser.HTMLParser` (autómata de estados) sin dependencias externas ni construcción de árboles DOM en memoria.
+
+---
+
+## Estructura del Repositorio
+
+El proyecto separa el entorno web reproducible (`dummy_web/`) del código del servicio y su instalador (`scrapingd/`):
 
 ```text
-daemon/
-├── dummy_web/
-│   ├── config.ini                      # Plantilla de configuración inicial (URL, intervalo, timeout)
-│   ├── dummy_web.html                  # Página HTML editable en tiempo real para simular cambios
-│   └── dummy_web_http_local_server.py  # Servidor HTTP local aislado vinculado a 127.0.0.1
-└── scrapingd/
-    ├── scrapingd.py                    # Código fuente del daemon (POSIX, parser SAX, señales, D-Bus)
-    └── Install_scrapingd.py            # Script de instalación automatizada en espacio de usuario
+dummy_web/
+    ├── config.ini                      # Plantilla de configuración (URL, intervalo, timeout)
+    ├── dummy_web.html                  # Página HTML editable en vivo para simular cambios de precio
+    └── dummy_web_http_local_server.py  # Servidor HTTP local aislado vinculado a 127.0.0.1:8000
+scrapingd/
+    ├── scrapingd.py                    # Código fuente del daemon (start, stop, restart, reload, status)
+    └── Install_scrapingd.py            # Script de despliegue automatizado en espacio de usuario
 ```
 
-### Separación entre directorio de desarrollo y directorio de ejecución
-* **Entorno fuente (`daemon/`):** Contiene los archivos originales y la plantilla `dummy_web/config.ini`.
-* **Entorno desplegado (`~/scrapingd/` y `~/.config/systemd/user/`):** Al ejecutar `Install_scrapingd.py`, se crea una instalación autónoma en `~/scrapingd/` con su propio entorno virtual (`venv`), copia de `scrapingd.py` y su archivo activo `~/scrapingd/config.ini`, registrando el servicio en el gestor de usuario de `systemd`.
-
-### Decisión de diseño: Unidad de usuario (`systemd --user`) frente a `root`
-Para que un daemon desvinculado de la terminal (`TTY = ?`) pueda mostrar notificaciones emergentes en pantalla mediante `notify-send`, necesita conectarse al *Unix Domain Socket* `/run/user/<UID>/bus` (`org.freedesktop.Notifications`). El kernel verifica las credenciales del proceso mediante `SCM_CREDENTIALS` y rechaza conexiones de otros UIDs. Por este motivo, tanto `Install_scrapingd.py` como `scrapingd.service` se ejecutan bajo el **UID del propio usuario** mediante `systemd --user`, evitando correr código de red con privilegios de superusuario y heredando de forma nativa `DBUS_SESSION_BUS_ADDRESS`.
+### Archivos generados tras la instalación
+Al ejecutar `Install_scrapingd.py`, se crea un entorno de ejecución desacoplado del repositorio:
+* **`~/scrapingd/`**: Contiene la copia ejecutable de `scrapingd.py`, su entorno virtual aislado (`venv/`), la configuración activa (`config.ini`) y el registro de actividad (`scrapingd.log`).
+* **`~/.config/systemd/user/scrapingd.service`**: Unidad de usuario de `systemd` configurada con `Type=forking`, `RuntimeDirectory=scrapingd` y `PIDFile=%t/scrapingd/scrapingd.pid`.
 
 ---
 
-## 2. Requisitos Previos
+## Requisitos Previos
 
-* **Sistema operativo:** Linux con `systemd` y sesión de escritorio activa (`XDG_RUNTIME_DIR` definido).
-* **Intérprete:** Python 3.8 o superior (incorpora `from __future__ import annotations` para compatibilidad retroactiva de anotaciones de tipo `X | None`).
-* **Cliente de notificaciones D-Bus:** Utilidad `notify-send` disponible en el sistema:
+* **Sistema operativo:** Linux con `systemd` y sesión gráfica activa (`XDG_RUNTIME_DIR` definido).
+* **Intérprete:** Python 3.8 o superior (incluye `from __future__ import annotations` para compatibilidad retroactiva en anotaciones de tipo).
+* **Cliente de notificaciones:** Utilidad `notify-send` instalada en el sistema:
   ```bash
-  # En Debian / Ubuntu:
+  # Debian / Ubuntu
   sudo apt install libnotify-bin
   ```
 
 ---
 
-## 3. Guía de Despliegue y Puesta en Marcha
+## Instalación y Puesta en Marcha
 
-### Paso 1: Levantar el servidor web local reproducible (`dummy_web`)
-Para realizar pruebas deterministas sin depender de páginas externas ni sufrir bloqueos, el servidor HTTP local se vincula exclusivamente a la interfaz de *loopback* (`127.0.0.1:8000`) y lee `dummy_web.html` desde disco en cada petición `GET`.
+### 1. Clonar el repositorio
+```bash
+git clone [https://github.com/](https://github.com/)<tu-usuario>/<tu-repo>.git
+cd <tu-repo>/daemon
+```
 
-1. Comprueba el contenido de `daemon/dummy_web/dummy_web.html` (debe incluir el elemento `<span id="precio">`):
-   ```html
-   <!DOCTYPE html>
-   <html lang="es">
-   <head><meta charset="UTF-8"><title>Tienda de Prueba</title></head>
-   <body>
-       <h1>Servidor Rack 2U</h1>
-       <p>Precio actual: <span id="precio">499.90</span> EUR</p>
-   </body>
-   </html>
-   ```
-2. Verifica que `daemon/dummy_web/config.ini` apunta a dicha ruta:
+### 2. Iniciar el servidor web local (`dummy_web`)
+Para realizar pruebas deterministas sin depender de páginas externas, `dummy_web_http_local_server.py` sirve exclusivamente `dummy_web.html` en `127.0.0.1:8000` y lo lee desde disco en cada petición `GET`.
+
+1. Verifica que `dummy_web/config.ini` apunta a la ruta del servidor local:
    ```ini
    [scraper]
    url = [http://127.0.0.1:8000/dummy_web.html](http://127.0.0.1:8000/dummy_web.html)
@@ -66,125 +71,57 @@ Para realizar pruebas deterministas sin depender de páginas externas ni sufrir 
    [notificaciones]
    habilitadas = true
    ```
-3. En una primera terminal, arranca el servidor HTTP desde su carpeta:
+2. En una primera terminal, arranca el servidor HTTP:
    ```bash
-   cd daemon/dummy_web
+   cd dummy_web
    python3 dummy_web_http_local_server.py
    ```
 
-### Paso 2: Ejecutar el instalador automatizado (`Install_scrapingd.py`)
-En una segunda terminal (con tu usuario normal, **sin `sudo`**), sitúate en `daemon/scrapingd` y lanza el instalador:
+### 3. Desplegar el daemon (`Install_scrapingd.py`)
+En una segunda terminal, con tu usuario normal (**sin `sudo`**, para mantener el acceso al bus D-Bus de tu escritorio), ejecuta el instalador:
 
 ```bash
-cd daemon/scrapingd
+cd scrapingd
 python3 Install_scrapingd.py
 ```
 
-El instalador ejecuta de forma secuencial las siguientes fases:
-1. Comprueba que el proceso no corre como `root` (`os.geteuid() != 0`) y valida la variable de sesión `XDG_RUNTIME_DIR`.
-2. Crea el directorio de despliegue `~/scrapingd/` y copia `scrapingd.py` junto con `../dummy_web/config.ini` (si `~/scrapingd/config.ini` ya existe de un despliegue anterior, lo respeta para no perder cambios personalizados).
-3. Crea un entorno virtual aislado en `~/scrapingd/venv/`, actualiza el *shebang* (`#!`) de `~/scrapingd/scrapingd.py` al intérprete del `venv` y asigna permisos `0750`.
-4. Genera la unidad `~/.config/systemd/user/scrapingd.service` configurada con `Type=forking`, `RuntimeDirectory=scrapingd` y `PIDFile=%t/scrapingd/scrapingd.pid`.
-5. Ejecuta `systemctl --user daemon-reload`, habilita el servicio y lo arranca.
+El script valida que no se ejecute como `root`, prepara `~/scrapingd/`, crea el entorno virtual, ajusta el *shebang* (`#!`) y permisos (`0750`), registra la unidad `scrapingd.service` en `systemd --user` y arranca el servicio.
 
 ---
 
-## 4. Comprobación Funcional (Scraping y Alertas D-Bus)
+## Comprobación Funcional
 
-1. **Verificar el estado del servicio en `systemd`:**
+1. **Verificar el estado del servicio:**
    ```bash
    systemctl --user status scrapingd.service --no-pager
    ```
-   El servicio debe aparecer como `active (running)` mostrando el `Main PID` del proceso nieto demonizado.
+   Debe mostrarse como `active (running)` junto con el `Main PID` del proceso nieto.
 
-2. **Observar el registro de actividad en tiempo real:**
+2. **Monitorizar el log en tiempo real:**
    ```bash
    tail -f ~/scrapingd/scrapingd.log
    ```
-   En el arranque registra el precio base (`499.90 EUR`) y dispara la notificación de inicio en tu escritorio.
+   En el arranque registra el precio base (`499.90 EUR`) y dispara la notificación inicial en el escritorio.
 
-3. **Provocar una mutación de precio en `dummy_web.html`:**
-   Modifica el valor dentro de `daemon/dummy_web/dummy_web.html` desde otra consola:
+3. **Simular una variación de precio:**
+   Modifica el precio dentro de `dummy_web/dummy_web.html` desde otra terminal:
    ```bash
-   sed -i 's/499.90/399.00/' daemon/dummy_web/dummy_web.html
+   sed -i 's/499.90/399.00/' dummy_web/dummy_web.html
    ```
-   En un máximo de `intervalo_segundos` (3 segundos por defecto):
-   * La máquina de estados (`HTMLParser`) extrae el nuevo precio en flujo sin construir un árbol DOM en memoria.
-   * Se escribe en `~/scrapingd/scrapingd.log` la variación exacta (`499.90 EUR -> 399.00 EUR (-100.90 EUR)`).
-   * Se muestra en pantalla una notificación emergente con urgencia `critical` al tratarse de una bajada de precio (urgencia `normal` si sube).
+   En un máximo de 3 segundos, el daemon detectará la diferencia (`499.90 EUR -> 399.00 EUR (-100.90 EUR)`), la escribirá en `scrapingd.log` y mostrará una notificación emergente en pantalla.
 
 ---
 
-## 5. Verificación de Propiedades de Sistemas Operativos
+## Auditoría de Propiedades del Sistema (Evaluación)
 
-Los siguientes comandos permiten auditar a nivel de kernel los mecanismos implementados en `scrapingd.py`:
+Comandos para comprobar a nivel de kernel el funcionamiento interno del daemon:
 
-### 5.1. Anatomía POSIX del Daemon (`fork`, `setsid`, `chdir`, `umask`)
-El arranque ejecuta la secuencia POSIX de **doble `fork()`** con **`os.setsid()`** intermedia:
-* El **primer `fork()`** devuelve el control a `systemd` y garantiza que el proceso hijo no sea líder de su grupo (`PID != PGID`).
-* **`os.setsid()`** crea una nueva sesión y desvincula la terminal controladora (`TTY = ?`).
-* El **segundo `fork()`** asegura que el proceso nieto definitivo no sea líder de sesión (`PID != SID`), impidiendo que el kernel pueda reasignarle una terminal si abre un dispositivo `/dev/tty*` en el futuro.
-* **`os.chdir("/")`** y **`os.umask(0)`** evitan bloquear el desmontaje del sistema de archivos del usuario y fijan una máscara limpia.
-
-**Comprobación:**
-```bash
-ps -eo pid,ppid,pgid,sid,tty,args | grep scrapingd.py
-```
-*Resultado esperado:* Columna `TTY` marcada como **`?`**, `PPID` igual a `1` (o al gestor `systemd --user`) y `PID != SID`.
-
-### 5.2. Aislamiento de Descriptores de Archivo (`dup2` a `/dev/null`)
-Se vacían los *buffers* de usuario y se redirigen los descriptores estándar `0` (`stdin`), `1` (`stdout`) y `2` (`stderr`) hacia `/dev/null` mediante `os.dup2()`. Esto evita que el kernel reutilice los descriptores `0-2` al abrir sockets TCP en `urllib.request.urlopen()`.
-
-**Comprobación:**
-```bash
-ls -l /proc/$(pgrep -f "scrapingd.py start")/fd
-```
-*Resultado esperado:*
-```text
-0 -> /dev/null
-1 -> /dev/null
-2 -> /dev/null
-3 -> /run/user/1000/scrapingd/scrapingd.pid
-4 -> /home/upm/scrapingd/scrapingd.log
-```
-
-### 5.3. Exclusión Mutua Atómica con `fcntl.flock(2)`
-Para evitar condiciones de carrera (*TOCTOU*) al comprobar el archivo `.pid` o bloqueos permanentes tras un cierre abrupto (`SIGKILL`), el daemon mantiene abierto el descriptor del archivo PID (`fd 3`) y aplica un bloqueo exclusivo no bloqueante (`LOCK_EX | LOCK_NB`) directamente en la tabla de archivos del kernel.
-
-**Comprobación del bloqueo activo en el kernel:**
-```bash
-lslocks | grep scrapingd.pid
-```
-**Prueba de rechazo ante intento de segunda instancia:**
-```bash
-~/scrapingd/scrapingd.py start
-# Salida esperada en stderr (código de salida 1):
-# Error: otra instancia ya mantiene el bloqueo sobre /run/user/1000/scrapingd/scrapingd.pid
-```
-
-### 5.4. Manejo de Señales (`SIGHUP`, `SIGTERM`) y Espera Interrumpible
-Para evitar la latencia de `time.sleep()` (que desde Python 3.5 reinicia la *syscall* `clock_nanosleep` tras una señal según PEP 475), el bucle principal espera sobre `threading.Event().wait(timeout=self.intervalo)`. Los manejadores de señal activan el evento, despertando el hilo en microsegundos:
-
-* **Recarga de configuración en caliente (`SIGHUP`) sin perder el PID:**
-  1. Modifica `intervalo_segundos = 1` en el archivo activo **`~/scrapingd/config.ini`**.
-  2. Envía `SIGHUP` a través de `systemd`:
-     ```bash
-     systemctl --user reload scrapingd.service
-     ```
-  3. Verifica en `~/scrapingd/scrapingd.log` que el nuevo intervalo entra en vigor conservando exactamente el mismo `PID`.
-
-* **Apagado controlado (`SIGTERM`):**
-  ```bash
-  systemctl --user stop scrapingd.service
-  ```
-  El proceso finaliza su iteración actual, libera el bloqueo `flock` y elimina el `.pid` mediante `atexit`, registrando `"Apagado limpio completado tras recibir SIGTERM."`.
-
-### 5.5. Tolerancia a Fallos y Autorrecuperación (`systemd`)
-La unidad especifica `Restart=on-failure` y `RestartSec=5`. Si se fuerza la caída inmediata del proceso con una señal no capturable (`SIGKILL`):
-
-```bash
-kill -9 $(pgrep -f "scrapingd.py start")
-sleep 6
-systemctl --user status scrapingd.service --no-pager
-```
-El kernel cierra automáticamente el descriptor `fd 3` liberando el lock huérfano, y `systemd --user` levanta una instancia nueva a los 5 segundos.
+| Propiedad | Comando de comprobación | Resultado esperado |
+| :--- | :--- | :--- |
+| **Desvinculación POSIX** | `ps -eo pid,ppid,pgid,sid,tty,args \| grep scrapingd.py` | Columna `TTY` en **`?`**, `PPID = 1` (o gestor `--user`) y `PID != SID`. |
+| **Descriptores aislados** | `ls -l /proc/$(pgrep -f "scrapingd.py start")/fd` | `0`, `1` y `2` apuntando a `/dev/null`; `3` al `.pid` y `4` al `.log`. |
+| **Bloqueo en kernel (`flock`)** | `lslocks \| grep scrapingd.pid` | Muestra el bloqueo `FLOCK WRITE` activo sobre el archivo PID. |
+| **Control de instancia única** | `~/scrapingd/scrapingd.py start` | Aborta con código `1` indicando que otra instancia mantiene el bloqueo. |
+| **Recarga en caliente (`SIGHUP`)** | `systemctl --user reload scrapingd.service` | Aplica cambios editados en `~/scrapingd/config.ini` sin alterar el `PID`. |
+| **Apagado limpio (`SIGTERM`)** | `systemctl --user stop scrapingd.service` | Libera el lock, borra el `.pid` y registra el cierre ordenado en el log. |
+| **Autorrecuperación (`systemd`)** | `kill -9 $(pgrep -f "scrapingd.py start") && sleep 6` | El kernel libera el `flock` huérfano y `systemd` relanza el servicio a los 5s. |
